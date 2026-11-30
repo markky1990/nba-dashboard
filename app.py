@@ -444,7 +444,7 @@ def init():
         for col, typ in (("result", "TEXT"), ("settled_at", "TEXT"), ("leg_results", "TEXT")):
             if col not in phave: c.execute(f"ALTER TABLE picks ADD COLUMN {col} {typ}")
         have = {r[1] for r in c.execute("PRAGMA table_info(pick_log)")}
-        for col, typ in (("price_close", "REAL"), ("close_book", "TEXT"), ("close_mins_before", "REAL"), ("model_id", "TEXT")):
+        for col, typ in (("price_close", "REAL"), ("close_book", "TEXT"), ("close_mins_before", "REAL"), ("model_id", "TEXT"), ("close_rechecked", "INT")):
             if col not in have: c.execute(f"ALTER TABLE pick_log ADD COLUMN {col} {typ}")
         chave = {r[1] for r in c.execute("PRAGMA table_info(combo_log)")}
         if "model_id" not in chave: c.execute("ALTER TABLE combo_log ADD COLUMN model_id TEXT")
@@ -920,8 +920,12 @@ def record_closing_prices(c):
     """For picks whose game has started, store the last price we archived before tip-off, to compare with the price we showed."""
     import odds
     for r in c.execute("""SELECT p.id, p.game_id, p.player_id, p.stat, p.line, p.side, p.book, g.tip_utc FROM pick_log p JOIN games g ON g.game_id=p.game_id
-                          WHERE p.price IS NOT NULL AND p.price_close IS NULL AND p.player_id<>'' AND g.tip_utc IS NOT NULL""").fetchall():
-        cp = odds.closing_price(c, r["game_id"], r["player_id"], r["stat"], r["line"], r["side"], r["book"], r["tip_utc"])
+                          WHERE p.price IS NOT NULL AND p.player_id<>'' AND g.tip_utc IS NOT NULL
+                            AND (p.price_close IS NULL OR (p.book IS NULL AND coalesce(p.close_book,'') <> 'sportsbet' AND p.close_rechecked IS NULL))""").fetchall():
+        # no book saved (Best picks): Sportsbet's final price first, the bookmaker shown by default; any bookmaker only if Sportsbet had none
+        cp = odds.closing_price(c, r["game_id"], r["player_id"], r["stat"], r["line"], r["side"], r["book"] or "sportsbet", r["tip_utc"]) or \
+             (None if r["book"] else odds.closing_price(c, r["game_id"], r["player_id"], r["stat"], r["line"], r["side"], None, r["tip_utc"]))
+        if r["book"] is None: c.execute("UPDATE pick_log SET close_rechecked=1 WHERE id=?", (r["id"],))
         if cp: c.execute("UPDATE pick_log SET price_close=?, close_book=?, close_mins_before=? WHERE id=?", (cp[0], cp[1], cp[2], r["id"]))
 
 def grade_picks():
@@ -1033,6 +1037,11 @@ def track_record(x_code: str = Header("")):
     out["by_stat"] = by
     cl = [r for r in V if r.get("price_close") and r["price"]]
     clv = [r["price"] / r["price_close"] - 1 for r in cl]
+    def beat(rows):
+        cl = [r for r in rows if r.get("price_close") and r["price"]]
+        return dict(n=len(cl), beat=sum(1 for r in cl if r["price"] > r["price_close"] + 1e-9), same=sum(1 for r in cl if abs(r["price"] - r["price_close"]) <= 1e-9),
+                    avg=(sum(r["price"] / r["price_close"] - 1 for r in cl) / len(cl)) if cl else None)
+    for k, rows in (("legs", L), ("calls", K), ("value", V)): out["by_kind"][k]["closing"] = beat(rows)
     out["closing"] = dict(n=len(clv), avg_clv=(sum(clv) / len(clv)) if clv else None, share_beat=(sum(1 for x in clv if x > 0) / len(clv)) if clv else None,
                           avg_mins_before_tip=(sum(r["close_mins_before"] for r in cl) / len(cl)) if cl else None)
     gc = [x for x in combos if x["result"] in ("won", "lost")]
@@ -2038,6 +2047,17 @@ def _safe(fn, default=None):
 # Past bookmaker prices for the owner-approved study (bought with the odds credits; no friends' data). Read-only, behind a private key:
 # only the SHA-256 of the key is stored here, so the key itself is never in the code.
 EXPORT_KEY_SHA256 = "344c5625c14120c185e07013dd527d4f9721d37e51b532f93eaeb5ac6b47b34a"
+
+@app.get("/api/export/picks")
+def export_picks(key: str = ""):
+    """The app's own published picks (Best picks, calls, value bets, daily combos) with prices, closing prices and results, for the owner-approved
+    bet-size study. Same private key as the past-prices export; no friends' names, picks or bets."""
+    import hashlib, hmac
+    if not hmac.compare_digest(hashlib.sha256(key.encode()).hexdigest(), EXPORT_KEY_SHA256): raise HTTPException(404, "Not found")
+    with closing(con()) as c:
+        picks = [dict(r) for r in c.execute("SELECT * FROM pick_log ORDER BY day, id")]
+        combos = [dict(r) for r in c.execute("SELECT * FROM combo_log ORDER BY day")]
+    return dict(picks=picks, combos=combos)
 
 @app.get("/api/export/hist_odds")
 def export_hist_odds(key: str = ""):

@@ -85,3 +85,21 @@ def test_results_are_split_by_kind_with_their_own_pretend_money(client):
     assert round(K["legs"]["bank"]["profit"], 2) == -2.0 and round(K["value"]["bank"]["profit"], 2) == 2.0 and K["calls"]["bank"]["profit"] == -10
     assert round(K["legs"]["bank"]["avg_price"], 2) == 1.4
     assert any(d.get("calls") for d in t["days"])                   # calls listed under their own name on the Results days
+
+
+def test_price_check_per_kind(client):
+    import sqlite3
+    c = sqlite3.connect(app.DB)
+    for i, (kind, price, close) in enumerate((("leg", 1.30, 1.25), ("leg", 1.30, 1.30), ("leg", 1.30, 1.40), ("call", 1.9, 1.8))):
+        c.execute("INSERT INTO pick_log(day,game_id,player_id,player,team,kind,stat,line,side,model_p,price,price_close,created,result) VALUES('2026-10-28','g',?,?,?,?,?,?,?,?,?,?,?,?)",
+                  (f"q{i}", "X", "A", kind, "pra", 30.5, "over", .7, price, close, "t", "won"))
+    c.commit(); k = client.get("/api/track").json()["by_kind"]
+    assert (k["legs"]["closing"]["n"], k["legs"]["closing"]["beat"], k["legs"]["closing"]["same"]) == (3, 1, 1)
+    assert k["calls"]["closing"]["beat"] == 1 and k["value"]["closing"]["n"] == 0
+
+def test_pick_history_export_needs_the_key(client, monkeypatch):
+    import hashlib
+    monkeypatch.setattr(app, "EXPORT_KEY_SHA256", hashlib.sha256(b"k3y").hexdigest())
+    assert client.get("/api/export/picks?key=nope").status_code == 404
+    r = client.get("/api/export/picks?key=k3y").json()
+    assert set(r) == {"picks", "combos"}

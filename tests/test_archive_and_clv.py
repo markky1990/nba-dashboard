@@ -20,3 +20,16 @@ def test_min_edge_is_stricter_when_status_unsure():
     import app
     assert app.min_edge({}) == app.MIN_EDGE
     assert app.min_edge({"injury": {"status": "Questionable"}}) == app.MIN_EDGE_UNSURE
+
+def test_best_picks_compare_with_sportsbets_last_price(tmp_path, monkeypatch):
+    import app
+    monkeypatch.setattr(app, "DB", str(tmp_path / "a.db")); app.init()
+    c = app.con(); odds.init(c)
+    tip = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=1)).strftime("%Y-%m-%dT%H:%MZ"); before = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=2)).isoformat()
+    c.execute("CREATE TABLE IF NOT EXISTS games(game_id TEXT PRIMARY KEY, date TEXT, tip_utc TEXT)")
+    c.execute("INSERT INTO games(game_id,date,tip_utc) VALUES('g1','2026-11-01',?)", (tip,))
+    c.executemany("INSERT INTO odds_archive VALUES(?,?,?,?,?,?,?,?)", [(before, "g1", "p1", "pra", 30.5, "over", 1.25, "sportsbet"), (before, "g1", "p1", "pra", 30.5, "over", 1.40, "tab")])
+    c.execute("INSERT INTO pick_log(day,game_id,player_id,player,team,kind,stat,line,side,model_p,price,book,created) VALUES('2026-10-31','g1','p1','X','A','leg','pra',30.5,'over',.8,1.30,NULL,'t')")
+    c.commit(); app.record_closing_prices(c); c.commit()
+    r = c.execute("SELECT price_close, close_book FROM pick_log").fetchone()
+    assert (r[0], r[1]) == (1.25, "sportsbet")         # Sportsbet's last price, not the best price anywhere
