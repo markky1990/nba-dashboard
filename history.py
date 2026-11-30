@@ -16,7 +16,12 @@ HISTORY_REGIONS = "au"
 HISTORY_MONTHLY_BUDGET = 5000       # credits a month for past prices (owner approved option B, 5,000 a month)
 HISTORY_EXTRA = {"2026-11": 5000}   # one-off extra the owner approved for November 2026 (spare credits, more past games sooner)
 
+# Owner decision (1 Dec 2026): until the plan renews on 5 Dec, spend about 2,000 credits on past REBOUNDS and ASSISTS for the past games we
+# already hold PRA for (about 20 credits a game), keeping at least 2,400 credits for the app's own fetches and the pre-game brake.
+RA_MONTH, RA_MARKETS, RA_BUDGET, RA_MIN_CREDITS, RA_EST_GAME = "2026-12", "player_rebounds,player_assists", 2000, 2400, 20
+
 def month_budget(month=None):
+    if (month or _month()) == RA_MONTH: return RA_BUDGET
     return HISTORY_MONTHLY_BUDGET + HISTORY_EXTRA.get(month or _month(), 0) if HISTORY_MONTHLY_BUDGET > 0 else 0
 DOWNLOAD_MARKETS = "player_points_rebounds_assists"   # option B: the market the top player calls use
 DOWNLOAD_MIN_CREDITS = 3000         # never buy past prices with fewer credits than this left (the app's normal fetches come first)
@@ -104,7 +109,7 @@ def spent(con, month=None):
     """Credits used on past prices this month: recorded costs, plus the usual cost for any request whose reply never came back."""
     init(con); month = month or _month(); tot = 0
     for kind, cost in con.execute("SELECT kind, cost FROM hist_fetch WHERE month=?", (month,)):
-        tot += cost if cost is not None else (EST_EVENTS if kind == "events" else EST_GAME)
+        tot += cost if cost is not None else (EST_EVENTS if kind in ("events", "raevents") else RA_EST_GAME if kind == "ra" else EST_GAME)
     return tot
 
 def _days(con):
@@ -128,7 +133,9 @@ def _cost(h):
 
 def download_step(con, budget=None):
     """Buy one past game day (if the month's budget and the credit balance allow). Returns what it did."""
-    init(con); budget = month_budget() if budget is None else budget
+    init(con)
+    if _month() == RA_MONTH: return ra_step(con, RA_BUDGET if budget is None else budget)
+    budget = month_budget() if budget is None else budget
     if budget <= 0: return dict(ran=False, reason="off")
     bal = odds.valid_balance((odds.status(con) or {}).get("remaining"))
     used = spent(con)
@@ -172,6 +179,58 @@ def download_step(con, budget=None):
         _note(con, f"game:{gid}", "game", "done", cost=c, prices=len(rows)); got += 1; prices += len(rows)
     if bal is not None: con.execute("INSERT OR REPLACE INTO odds_status VALUES('remaining', ?)", (str(int(bal)),)); con.commit()   # keep the app's credit count right
     return dict(ran=True, day=day, games=got, prices=prices, spent=used, balance=bal)
+
+def _ra_days(con):
+    """Past game days whose PRA we hold, in the same spread-out order, that still have a game without rebounds/assists (at most 3 tries a day)."""
+    have = {r[0] for r in con.execute("SELECT substr(k, 6) FROM hist_fetch WHERE kind='game' AND state='done'")}
+    done = {r[0] for r in con.execute("SELECT substr(k, 4) FROM hist_fetch WHERE kind='ra'")}
+    days = sorted({r[0] for r in con.execute("SELECT date FROM games WHERE game_id IN (%s)" % ",".join("?" * len(have)), list(have))}) if have else []
+    random.Random(2026).shuffle(days)
+    tried = {}
+    for (k,) in con.execute("SELECT k FROM hist_fetch WHERE kind='raevents'"): d = k.split(":")[1]; tried[d] = tried.get(d, 0) + 1
+    def open_day(d): return any(g in have and g not in done for (g,) in con.execute("SELECT game_id FROM games WHERE date=?", (d,)))
+    return [d for d in days if tried.get(d, 0) < 3 and open_day(d)]
+
+def ra_step(con, budget):
+    """Like download_step, but buys rebounds and assists for past games we already hold PRA for (owner decision, 1 Dec 2026)."""
+    bal = odds.valid_balance((odds.status(con) or {}).get("remaining")); used = spent(con)
+    def room(cost): return bal is not None and bal - cost >= RA_MIN_CREDITS and used + cost <= budget
+    if not room(EST_EVENTS + RA_EST_GAME): return dict(ran=False, reason="budget or balance", spent=used, balance=bal)
+    days = _ra_days(con)
+    if not days: return dict(ran=False, reason="all past game days done")
+    day = days[0]
+    have = {r[0] for r in con.execute("SELECT substr(k, 6) FROM hist_fetch WHERE kind='game' AND state='done'")}
+    games = [g for g in con.execute("SELECT game_id, home, away FROM games WHERE date=? AND home_pts IS NOT NULL", (day,)).fetchall() if g[0] in have]
+    nick = {k: v.lower() for k, v in __import__("slate").TEAM_NICK.items()}
+    abbr = lambda full: next((a for a, n in nick.items() if full.lower().endswith(n)), None)
+    ek = f"raevents:{day}:{con.execute('SELECT count(*) FROM hist_fetch WHERE k LIKE ?', (f'raevents:{day}:%',)).fetchone()[0] + 1}"
+    _note(con, ek, "raevents", "sent")
+    try: ev_js, h = _get("/historical/sports/basketball_nba/events", date=f"{day}T15:00:00Z")
+    except Exception as e: _note(con, ek, "raevents", "failed", cost=0); return dict(ran=True, day=day, state="failed", error=odds.scrub(e)[:200])
+    c = _cost(h); bal = odds.valid_balance(h.get("remaining")); used += c if c is not None else EST_EVENTS
+    _note(con, ek, "raevents", "done", cost=c)
+    events = ev_js.get("data") or []; got = 0; prices = 0
+    for gid, home, away in games:
+        if con.execute("SELECT 1 FROM hist_fetch WHERE k=?", (f"ra:{gid}",)).fetchone(): continue
+        ev = odds.match_event(events, home, away, f"{day}T23:30Z", abbr)
+        if not ev: _note(con, f"ra:{gid}", "ra", "no match", cost=0); continue
+        if not room(RA_EST_GAME): break
+        snap = (dt.datetime.fromisoformat(ev["commence_time"].replace("Z", "+00:00")) - dt.timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        _note(con, f"ra:{gid}", "ra", "sent")
+        try: js, h = _get(f"/historical/sports/basketball_nba/events/{ev['id']}/odds", date=snap, regions=HISTORY_REGIONS, markets=RA_MARKETS, oddsFormat="decimal")
+        except Exception: _note(con, f"ra:{gid}", "ra", "failed", cost=0); break
+        c = _cost(h); b = odds.valid_balance(h.get("remaining")); bal = b if b is not None else None; used += c if c is not None else RA_EST_GAME
+        rows = []
+        for bk in (js.get("data") or {}).get("bookmakers", []):
+            for m in bk.get("markets", []):
+                stat = odds.STAT_OF.get(m["key"])
+                for o in m.get("outcomes", []):
+                    try: rows.append((gid, js.get("timestamp") or snap, o.get("description") or "", stat, float(o["point"]), (o.get("name") or "").lower(), float(o["price"]), bk["key"]))
+                    except (KeyError, TypeError, ValueError): pass
+        con.executemany("INSERT OR IGNORE INTO hist_odds VALUES(?,?,?,?,?,?,?,?)", rows)
+        _note(con, f"ra:{gid}", "ra", "done", cost=c, prices=len(rows)); got += 1; prices += len(rows)
+    if bal is not None: con.execute("INSERT OR REPLACE INTO odds_status VALUES('remaining', ?)", (str(int(bal)),)); con.commit()
+    return dict(ran=True, day=day, games=got, prices=prices, spent=used, balance=bal, markets="rebounds+assists")
 
 def summary(con):
     """For /api/health: this month's spend and what has been stored so far."""

@@ -1,7 +1,13 @@
 """Past prices, step 1: ONE past game is fetched once, only with a known 3,000+ balance; the cost and what came back are recorded."""
 import json, sqlite3
 from contextlib import closing
+import pytest
 import app, history, odds
+
+@pytest.fixture(autouse=True)
+def _normal_month(request, monkeypatch):
+    """The PRA download tests run in an ordinary month (December 2026 buys rebounds/assists instead; tested below)."""
+    if "ra_" not in request.node.name: monkeypatch.setattr(history, "_month", lambda now=None: "2026-10")
 
 def _db(balance):
     c = sqlite3.connect(":memory:"); odds.init(c)
@@ -98,4 +104,25 @@ def test_off_when_budget_is_zero(monkeypatch):
 
 
 def test_november_has_the_approved_extra_5000_and_other_months_do_not():
-    assert history.month_budget("2026-11") == 10000 and history.month_budget("2026-12") == 5000
+    assert history.month_budget("2026-11") == 10000 and history.month_budget("2026-10") == 5000 and history.month_budget("2026-12") == 2000
+
+
+def _ra_db(balance):
+    c = _season_db(balance, days=2); history.init(c)
+    for g in ("g00", "g01", "g10"): c.execute("INSERT INTO hist_fetch VALUES(?,?,?,?,?,?,?)", (f"game:{g}", "2026-11", "game", "done", 10, 2, "t"))   # PRA already held
+    c.commit(); return c
+
+def test_ra_december_buys_rebounds_and_assists_for_games_with_pra_once(monkeypatch):
+    monkeypatch.setenv("ODDS_API_KEY", "k"); monkeypatch.setattr(history, "_month", lambda now=None: "2026-12")
+    log = []; monkeypatch.setattr(history, "_get", _fake_api(log, {"v": 4400}, cost=20)); c = _ra_db("4400")
+    for _ in range(6): history.download_step(c)
+    odds_calls = [(p, m) for p, d, m in log if p.endswith("/odds")]
+    assert len(odds_calls) == 3 and all(m == "player_rebounds,player_assists" for p, m in odds_calls)      # only the 3 games we hold PRA for, each once
+    assert history.download_step(c)["reason"] == "all past game days done"
+
+def test_ra_keeps_2400_credits_and_a_2000_budget(monkeypatch):
+    monkeypatch.setenv("ODDS_API_KEY", "k"); monkeypatch.setattr(history, "_month", lambda now=None: "2026-12")
+    log = []; monkeypatch.setattr(history, "_get", _fake_api(log, {"v": 2440}, cost=20)); c = _ra_db("2440")
+    for _ in range(5): history.download_step(c)
+    assert int(c.execute("SELECT v FROM odds_status WHERE k='remaining'").fetchone()[0]) >= 2400
+    assert len([1 for p, *_ in log if p.endswith("/odds")]) == 0 or history.spent(c) <= 2000
