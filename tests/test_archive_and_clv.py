@@ -33,3 +33,16 @@ def test_best_picks_compare_with_sportsbets_last_price(tmp_path, monkeypatch):
     c.commit(); app.record_closing_prices(c); c.commit()
     r = c.execute("SELECT price_close, close_book FROM pick_log").fetchone()
     assert (r[0], r[1]) == (1.25, "sportsbet")         # Sportsbet's last price, not the best price anywhere
+
+def test_closing_export_keeps_each_bookmakers_last_price_before_tip(tmp_path, monkeypatch):
+    import app, hashlib
+    from fastapi.testclient import TestClient
+    monkeypatch.setattr(app, "DB", str(tmp_path / "e.db")); monkeypatch.setattr(app, "EXPORT_KEY_SHA256", hashlib.sha256(b"k").hexdigest()); app.init()
+    c = app.con(); odds.init(c)
+    c.execute("CREATE TABLE IF NOT EXISTS games(game_id TEXT PRIMARY KEY, date TEXT, tip_utc TEXT)"); c.execute("INSERT INTO games(game_id,date,tip_utc) VALUES('g','2026-11-01','2026-11-02T00:00Z')")
+    c.executemany("INSERT INTO odds_archive VALUES(?,?,?,?,?,?,?,?)", [("2026-11-01T20:00:00+00:00", "g", "p", "reb", 8.5, "over", 1.9, "sportsbet"),
+        ("2026-11-01T23:30:00+00:00", "g", "p", "reb", 8.5, "over", 1.8, "sportsbet"), ("2026-11-02T00:30:00+00:00", "g", "p", "reb", 8.5, "over", 1.5, "sportsbet")]); c.commit()
+    cl = TestClient(app.app)
+    assert cl.get("/api/export/closing?key=x").status_code == 404
+    rows = cl.get("/api/export/closing?key=k").json()["rows"]
+    assert len(rows) == 1 and rows[0][6] == 1.8                 # the last price before tip-off, not the one after

@@ -2059,6 +2059,21 @@ def export_picks(key: str = ""):
         combos = [dict(r) for r in c.execute("SELECT * FROM combo_log ORDER BY day")]
     return dict(picks=picks, combos=combos)
 
+@app.get("/api/export/closing")
+def export_closing(key: str = ""):
+    """This season's saved prices for single stats (points, rebounds, assists) and PRA: each bookmaker's LAST price before tip-off, for the
+    owner-approved study of single-stat calls. Same private key; prices only (no friends' data)."""
+    import hashlib, hmac
+    if not hmac.compare_digest(hashlib.sha256(key.encode()).hexdigest(), EXPORT_KEY_SHA256): raise HTTPException(404, "Not found")
+    cols = ["game_id", "player_id", "stat", "line", "side", "book", "price", "fetched_at", "tip_utc"]
+    with closing(con()) as c:
+        try:
+            rows = c.execute("""SELECT a.game_id, a.player_id, a.stat, a.line, a.side, a.book, a.price, max(a.fetched_at), g.tip_utc FROM odds_archive a JOIN games g ON g.game_id=a.game_id
+                                WHERE a.stat IN ('pts','reb','ast','pra') AND g.tip_utc IS NOT NULL AND substr(a.fetched_at,1,16) <= substr(g.tip_utc,1,16)
+                                GROUP BY a.game_id, a.player_id, a.stat, a.line, a.side, a.book""").fetchall()
+        except sqlite3.OperationalError: rows = []
+    return dict(cols=cols, rows=[list(r) for r in rows])
+
 @app.get("/api/export/hist_odds")
 def export_hist_odds(key: str = ""):
     import hashlib, hmac
