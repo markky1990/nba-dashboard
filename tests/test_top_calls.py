@@ -1,4 +1,4 @@
-"""Top player calls: each team's top player, over/under the bookmaker's main pts+reb+ast line, only the 3 clearest (60%+), same safety rules as Best picks."""
+"""Top player calls: each team's top player, over/under the bookmaker's main pts+reb+ast line, only the 3 clearest (56%+ after leaning halfway to the bookmaker), same safety rules as Best picks."""
 import datetime as dt
 import app
 
@@ -19,4 +19,14 @@ def test_top_three_clearest_calls_only(monkeypatch):
     monkeypatch.setattr(app, "_team_history", lambda c, t, o: None)
     calls = app.compute_calls()["calls"]
     assert [(x["player_id"], x["side"]) for x in calls] == [("b", "over"), ("a", "under"), ("g", "over")]
-    assert calls[1]["line"] == 30.5 and round(calls[1]["p"], 2) == 0.70 and calls[1]["price"] == 1.9     # the main (evenly priced) line, under price
+    assert calls[1]["line"] == 30.5 and round(calls[1]["p"], 2) == 0.60 and calls[1]["price"] == 1.9     # the main (evenly priced) line, under price
+    assert round(calls[1]["app_p"], 2) == 0.70 and round(calls[1]["mkt_p"], 2) == 0.50                      # honest chance: halfway between the app (70%) and the bookmaker (50%)
+
+
+def test_weak_calls_and_lines_without_both_prices_are_left_out(monkeypatch):
+    weak = P("w", "AAA", "BBB", 30, 0.61)                                  # 61% alone -> 55.5% after leaning: below 56%
+    one_sided = P("o", "CCC", "DDD", 30, 0.80); one_sided["book"]["pra"] = [dict(line=30.5, price=1.9, under=None, p_over=0.8, book="sportsbet")]
+    monkeypatch.setattr(app, "enriched", lambda: [weak, one_sided]); monkeypatch.setattr(app, "next_game_day", lambda p: p)
+    monkeypatch.setattr(app, "model_status", lambda p=None: (None, None)); monkeypatch.setattr(app, "game_preds", lambda: {})
+    monkeypatch.setattr(app, "_team_history", lambda c, t, o: None)
+    assert app.compute_calls()["calls"] == []

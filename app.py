@@ -1309,7 +1309,9 @@ def compute_best():
         if "why" not in c: c["why"] = plain_why(pmap.get((c["game_id"], c["player_id"])) or {}, c["stat"], c["line"])
     return dict(legs=cands[:8], combo=dict(legs=combo, joint=res["joint"] if res else None, fair_odds=res["fair_odds"] if res else None), playing=playing_picks())
 
-CALL_MIN_P = 0.60          # Top player calls: only calls the model rates at least this likely
+CALL_MIN_P = 0.56          # Top player calls: shown only if at least this likely AFTER leaning halfway to the bookmaker (honest chance)
+# Replay of ~1,900 main Pts+Reb+Ast lines (2025-26): when the app alone said 65-80% these came true only ~53-57% of the time, and live calls won 51%
+# when the app said 69%. The bookmaker is close to right on these even-money lines, so the chance shown is moved halfway to its (margin-free) figure.
 CALL_SKIP_INJURY = ("out", "doubtful", "questionable", "day-to-day", "game-time decision")
 
 def _main_pra_line(entries):
@@ -1349,7 +1351,10 @@ def compute_calls():
             if not e or e.get("p_over") is None: continue
             side = "over" if e["p_over"] >= 0.5 else "under"; chance = e["p_over"] if side == "over" else 1 - e["p_over"]
             price = e["price"] if side == "over" else e.get("under")
-            if chance < CALL_MIN_P or not price: continue
+            if not price or not e.get("under") or not e.get("price"): continue          # both sides are needed to know the bookmaker's own chance
+            io, iu = 1 / e["price"], 1 / e["under"]; mkt = (io if side == "over" else iu) / (io + iu)
+            app_chance = chance; chance = VALUE_LEAN * mkt + (1 - VALUE_LEAN) * app_chance      # honest chance: halfway between the app and the bookmaker
+            if chance < CALL_MIN_P: continue
             tags = []; g = gp.get(p["game_id"]) or {}
             if g.get("margin") is not None:
                 fav = g["margin"] if p["home"] else -g["margin"]
@@ -1361,7 +1366,7 @@ def compute_calls():
             if p.get("absent"): tags.append(f"{len(p['absent'])} teammate{'s' if len(p['absent']) > 1 else ''} out")
             l10 = [x["pts"] + x["reb"] + x["ast"] for x in (p.get("last10") or [])]
             out.append(dict(price_time=p.get("odds_at"), game_id=p["game_id"], player_id=p["player_id"], player=p["player"], team=team, opp=p["opp"], home=p["home"], start=p["start"],
-                            stat="pra", line=e["line"], side=side, why=plain_why(p, "pra", e["line"], side), p=chance, price=price, book=e.get("book"), expects=round(pra, 1), tags=tags,
+                            stat="pra", line=e["line"], side=side, why=plain_why(p, "pra", e["line"], side), p=chance, app_p=app_chance, mkt_p=mkt, price=price, book=e.get("book"), expects=round(pra, 1), tags=tags,
                             last10=l10, minutes=p.get("min"), absent=[a["name"] for a in (p.get("absent") or [])][:3]))
     out.sort(key=lambda x: -x["p"])
     return dict(calls=out[:3])
