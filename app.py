@@ -2071,6 +2071,132 @@ def export_hist_odds(key: str = ""):
     cols = ["game_id", "snapshot", "player", "stat", "line", "side", "price", "book", "date", "home", "away"]
     return dict(cols=cols, rows=[list(r) for r in rows])
 
+# ---------- late-news alerts: an important player newly ruled out shortly before his game -> picks worked out again -> phone alert ----------
+NEWS_EVERY = 180              # seconds between looks at the injury report while a game is near
+NEWS_WINDOW_H = 4             # only in the hours before a tip-off still to come (no alerts overnight or for tomorrow's games)
+NEWS_MIN_MINUTES = 24         # "important": averages this many minutes over his last 10 games
+
+def _news_tables(c):
+    c.execute("CREATE TABLE IF NOT EXISTS push_subs(endpoint TEXT PRIMARY KEY, sub TEXT, user TEXT, created TEXT)")
+    c.execute("CREATE TABLE IF NOT EXISTS news_state(player TEXT PRIMARY KEY, status TEXT, team TEXT)")
+    c.execute("CREATE TABLE IF NOT EXISTS news_log(id INTEGER PRIMARY KEY, at TEXT, players TEXT, title TEXT, body TEXT, sent INT)")
+
+def _push_key():
+    import push
+    return push.load_key(os.path.join(os.path.dirname(DB), "vapid.pem"))
+
+def current_picks():
+    """Today's published picks (Best picks, calls, value player picks) as one list, to say what changed after news."""
+    out = []
+    try:
+        b = _not_started_best(cached_calc("best", compute_best)) or {}
+        out += [dict(l, kind="leg", side="over") for l in b.get("legs", []) if l.get("price")]
+        out += [dict(x, kind="call") for x in (cached_calc("calls", compute_calls) or {}).get("calls", [])]
+        out += [dict(o, kind="value") for o in (_not_started_value(cached_calc("value", compute_value)) or {}).get("picks", []) if o.get("kind") == "player"]
+    except Exception: logging.exception("current picks failed")
+    return out
+
+def _games_near(now):
+    """Teams whose game tips off within NEWS_WINDOW_H hours and has not started."""
+    teams = set()
+    for p in projections_all():
+        try: t = dt.datetime.fromisoformat(p["start"].replace("Z", "+00:00"))
+        except Exception: continue
+        if now < t <= now + dt.timedelta(hours=NEWS_WINDOW_H): teams.update({p["team"], p.get("opp")})
+    return {t for t in teams if t}
+
+def _important(c):
+    q = """SELECT player FROM (SELECT player, min, ROW_NUMBER() OVER (PARTITION BY player_id ORDER BY date DESC) rn FROM player_games WHERE date >= date('now','-30 day'))
+           WHERE rn <= 10 GROUP BY player HAVING avg(min) >= ?"""
+    try: return {r[0] for r in c.execute(q, (NEWS_MIN_MINUTES,))}
+    except sqlite3.OperationalError: return set()
+
+def news_check_once(now=None, wait=True):
+    """One look at the injury report. Stores the report; on news, works the picks out again and sends an alert. Returns the alert or None."""
+    import news
+    now = now or dt.datetime.now(dt.timezone.utc)
+    teams = _games_near(now)
+    if not teams: return None
+    inj = sl.injuries(); cur = {n: (v["status"], v["team"]) for n, v in inj.items()}
+    with closing(con()) as c:
+        _news_tables(c)
+        before = {r[0]: (r[1], r[2]) for r in c.execute("SELECT player, status, team FROM news_state")}
+        first = not before
+        c.execute("DELETE FROM news_state"); c.executemany("INSERT INTO news_state VALUES(?,?,?)", [(n, s, t) for n, (s, t) in cur.items()]); c.commit()
+        if first: return None                                   # the first look only remembers the report
+        events = news.changes(before, cur, teams, _important(c))
+    if not events: return None
+    picks_before = current_picks()
+    if wait:
+        while not request_refresh("news"): time.sleep(10)        # one already running: queue ours after it
+        t0 = time.time()
+        while _job["state"] != "idle" and time.time() - t0 < 900: time.sleep(5)
+    added, removed = news.pick_diff(picks_before, current_picks())
+    msg = news.message(events, added, removed)
+    sent = send_alert(msg)
+    with closing(con()) as c:
+        _news_tables(c)
+        c.execute("INSERT INTO news_log(at,players,title,body,sent) VALUES(?,?,?,?,?)", (now.isoformat(), json.dumps(events), msg["title"], msg["body"], sent)); c.commit()
+    return dict(msg, sent=sent)
+
+def send_alert(msg):
+    """Send to every phone that turned alerts on; forget phones whose subscription has ended. Returns how many were delivered."""
+    import push
+    with closing(con()) as c:
+        _news_tables(c); subs = [(r[0], json.loads(r[1])) for r in c.execute("SELECT endpoint, sub FROM push_subs")]
+    if not subs: return 0
+    key = _push_key(); ok = 0; gone = []
+    for ep, sub in subs:
+        try:
+            code = push.send(key, sub, dict(msg, url="/"))
+            if code in (404, 410): gone.append(ep)
+            elif 200 <= code < 300: ok += 1
+        except Exception: logging.exception("alert failed")
+    if gone:
+        with closing(con()) as c: c.executemany("DELETE FROM push_subs WHERE endpoint=?", [(g,) for g in gone]); c.commit()
+    return ok
+
+def _news_loop():
+    time.sleep(150)
+    while True:
+        try: news_check_once()
+        except Exception: logging.exception("news check failed")
+        time.sleep(NEWS_EVERY)
+
+if os.environ.get("AUTO_REFRESH") == "1":
+    threading.Thread(target=_news_loop, daemon=True).start()
+
+@app.get("/api/push/key")
+def push_key(x_code: str = Header("")):
+    check(x_code)
+    import push
+    return dict(key=push.public_key(_push_key()))
+
+@app.post("/api/push/subscribe")
+def push_subscribe(body: dict = Body(...), x_user: str = Header(""), x_code: str = Header("")):
+    check(x_code); sub = body.get("sub") or {}
+    ep = str(sub.get("endpoint") or ""); keys = sub.get("keys") or {}
+    if not ep.startswith("https://") or not keys.get("p256dh") or not keys.get("auth") or len(ep) > 1000: raise HTTPException(400, "Not a valid subscription")
+    with closing(con()) as c:
+        _news_tables(c)
+        c.execute("INSERT OR REPLACE INTO push_subs VALUES(?,?,?,?)", (ep, json.dumps(dict(endpoint=ep, keys=dict(p256dh=str(keys["p256dh"])[:200], auth=str(keys["auth"])[:100]))),
+                  (x_user or "")[:30], dt.datetime.now(dt.timezone.utc).isoformat())); c.commit()
+    return dict(ok=True)
+
+@app.post("/api/push/unsubscribe")
+def push_unsubscribe(body: dict = Body(...), x_code: str = Header("")):
+    check(x_code)
+    with closing(con()) as c: _news_tables(c); c.execute("DELETE FROM push_subs WHERE endpoint=?", (str(body.get("endpoint") or ""),)); c.commit()
+    return dict(ok=True)
+
+@app.get("/api/news")
+def recent_news(x_code: str = Header("")):
+    """Late news from the last 12 hours, newest first, for the note on Best picks."""
+    check(x_code); since = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=12)).isoformat()
+    with closing(con()) as c:
+        _news_tables(c)
+        return [dict(at=r[0], title=r[1], body=r[2]) for r in c.execute("SELECT at, title, body FROM news_log WHERE at >= ? ORDER BY at DESC LIMIT 5", (since,))]
+
 @app.get("/api/health")
 def health():
     """Public, secret-free status in plain terms. Always answers with useful text, even when the database or storage cannot be read."""
