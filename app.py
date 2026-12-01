@@ -1203,6 +1203,60 @@ def compute_value():
     ranked.sort(key=lambda o: -o["adj_edge"])
     return dict(picks=ranked[:10], odds_connected=bool(_o.available()))
 
+WEAKER_BY = 0.08          # a saved pick whose chance has since dropped by this much or more is flagged "app now less sure"
+LATE_AFTER_MIN = 20       # a pick first shown this many minutes after the day's first pick is marked as added late
+
+def _now_view(game_id, player_id, stat, line):
+    """(chance now at exactly this line or None, injury status now or None) from the latest projections and prices."""
+    p = next((x for x in enriched() if x["game_id"] == game_id and str(x["player_id"]) == str(player_id)), None)
+    if not p: return None, None
+    e = next((b for b in (p.get("book") or {}).get(stat, []) if abs(b["line"] - line) < 1e-9), None)
+    return (e["p_over"] if e else None), (p.get("injury") or {}).get("status")
+
+def stable_best(res):
+    """Best picks as Mark wants them: once a pick is shown it stays until its game starts (it is the one Results grades). A saved pick the app
+    would no longer choose is kept with a warning and today's chance; picks first shown later in the day are marked; the daily combo is the saved one."""
+    legs = res.get("legs") or []
+    now = dt.datetime.now(dt.timezone.utc)
+    with closing(con()) as c:
+        days = {et_day(l["start"]) for l in legs if l.get("start")}
+        if not days:
+            ps = [x for x in enriched() if not has_started(x["start"])]
+            days = {et_day(min(x["start"] for x in ps))} if ps else set()
+        if not days: return res
+        day = min(days)
+        rows = [dict(r) for r in c.execute("SELECT * FROM pick_log WHERE kind='leg' AND price IS NOT NULL AND day=? ORDER BY id", (day,))]
+        starts = {r["game_id"]: _game_start(c, r["game_id"]) for r in rows}
+        crow = c.execute("SELECT legs, joint, fair_odds, created FROM combo_log WHERE day=?", (day,)).fetchone()
+    rows = [r for r in rows if starts.get(r["game_id"]) and not has_started(starts[r["game_id"]])]
+    if not rows: return res
+    first = min(dt.datetime.fromisoformat(r["created"]) for r in rows)
+    cur = {(l["game_id"], str(l["player_id"]), l["stat"]): l for l in legs}
+    out, seen = [], set()
+    for r in rows:
+        k = (r["game_id"], str(r["player_id"]), r["stat"]); seen.add(k); l = cur.get(k)
+        p_now, inj = _now_view(r["game_id"], r["player_id"], r["stat"], r["line"])
+        x = dict(l) if l else dict(game_id=r["game_id"], player_id=r["player_id"], player=r["player"], team=r["team"], stat=r["stat"], side="over", hit=r["hit"], n=r["n"],
+                                   real=True, starting=True, start=starts[r["game_id"]], why=None)
+        x.update(line=r["line"], price=r["price"], p_then=r["model_p"], p=p_now if p_now is not None else (l["p"] if l and l["line"] == r["line"] else r["model_p"]),
+                 saved_at=r["created"], late=(dt.datetime.fromisoformat(r["created"]) - first).total_seconds() > LATE_AFTER_MIN * 60)
+        if not l or l["line"] != r["line"]: x["dropped"] = True; x["now_line"] = l["line"] if l else None
+        if inj in ("Out", "Doubtful"): x["dropped"] = True; x["injury_now"] = inj
+        x["weaker"] = p_now is not None and p_now <= r["model_p"] - WEAKER_BY
+        out.append(x)
+    out += [l for k, l in cur.items() if k not in seen]                       # shown but not saved (no price): as before
+    out.sort(key=lambda x: bool(x.get("dropped") or x.get("weaker")))          # picks the app still stands by first
+    combo = res.get("combo")
+    if crow and crow[0]:
+        cl = []
+        for l in json.loads(crow[0]):
+            p_now, inj = _now_view(l["game_id"], l["player_id"], l["stat"], l["line"])
+            cl.append(dict(l, side="over", p_then=l.get("p"), p=p_now if p_now is not None else l.get("p"), weaker=bool(inj in ("Out", "Doubtful") or (p_now is not None and p_now <= (l.get("p") or 0) - WEAKER_BY)),
+                           injury_now=inj if inj in ("Out", "Doubtful") else None, start=starts.get(l["game_id"]), price=next((x["price"] for x in out if x["game_id"] == l["game_id"] and str(x["player_id"]) == str(l["player_id"]) and x["stat"] == l["stat"]), None)))
+        if not any(x.get("start") and has_started(x["start"]) for x in cl):
+            combo = dict(legs=cl, joint=crow[1], fair_odds=crow[2], saved=True)
+    return dict(res, legs=out, combo=combo)
+
 @app.get("/api/best")
 def best(x_code: str = Header("")):
     """Safest legs of the day plus a suggested 2-3 leg combo aiming for fair odds of ~2.0+ while staying likely. Also locks them into the track record."""
@@ -1210,6 +1264,8 @@ def best(x_code: str = Header("")):
     res = _not_started_best(cached_calc("best", compute_best))
     try: log_picks(best=res, value=_not_started_value(cached_calc("value", compute_value)))
     except Exception: logging.exception("pick logging failed")
+    try: res = stable_best(res)
+    except Exception: logging.exception("stable best failed")
     return dict(res, locked=_safe(locked_picks, None))
 
 STEADY_CV = 0.265        # a player whose PRA swings less than this (as a share of his average) over his last 20 games is among the steadiest third (5 seasons of tests)
