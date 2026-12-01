@@ -1451,6 +1451,7 @@ def compute_best():
         if "why" not in c: c["why"] = plain_why(pmap.get((c["game_id"], c["player_id"])) or {}, c["stat"], c["line"])
     return dict(legs=cands[:8], combo=dict(legs=combo, joint=res["joint"] if res else None, fair_odds=res["fair_odds"] if res else None), playing=playing_picks())
 
+CALL_STATS = ("reb", "ast")     # Top player calls use rebounds or assists (owner decision, 1 Dec 2026; was Pts+Reb+Ast)
 CALL_MIN_P = 0.56          # Top player calls: shown only if at least this likely AFTER leaning halfway to the bookmaker (honest chance)
 # Replay of ~1,900 main Pts+Reb+Ast lines (2025-26): when the app alone said 65-80% these came true only ~53-57% of the time, and live calls won 51%
 # when the app said 69%. The bookmaker is close to right on these even-money lines, so the chance shown is moved halfway to its (margin-free) figure.
@@ -1475,8 +1476,9 @@ def _team_history(c, team, opp):
     return float(m.res.mean()) if len(m) >= 2 else None
 
 def compute_calls():
-    """Top player calls: each team's top player in the next day's games, over or under his points+rebounds+assists line at the bookmaker,
-    keeping only the 3 calls the model rates most likely (60%+). Same safety rules as Best picks."""
+    """Top player calls: each team's top player in the next day's games, over or under his REBOUNDS or ASSISTS main line at the bookmaker
+    (whichever the honest chance favours more), keeping the 3 most likely at 56%+. Same safety rules as Best picks.
+    Owner decision (1 Dec 2026): rebounds/assists replaced Pts+Reb+Ast because they came true more often (this season ~56% vs ~45-53%)."""
     preds = next_game_day([p for p in enriched() if not p.get("frozen") and not has_started(p["start"])])
     _, why = model_status(preds)
     if why: return dict(calls=[], notice=why)
@@ -1489,14 +1491,16 @@ def compute_calls():
         for team, (p, pra) in top.items():
             if ((p.get("injury") or {}).get("status") or "").strip().lower() in CALL_SKIP_INJURY: continue
             if p.get("returning") or p.get("new_team") or is_stale(p.get("odds_age_h")): continue
-            e = _main_pra_line((p.get("book") or {}).get("pra") or [])
-            if not e or e.get("p_over") is None: continue
-            side = "over" if e["p_over"] >= 0.5 else "under"; chance = e["p_over"] if side == "over" else 1 - e["p_over"]
-            price = e["price"] if side == "over" else e.get("under")
-            if not price or not e.get("under") or not e.get("price"): continue          # both sides are needed to know the bookmaker's own chance
-            io, iu = 1 / e["price"], 1 / e["under"]; mkt = (io if side == "over" else iu) / (io + iu)
-            app_chance = chance; chance = VALUE_LEAN * mkt + (1 - VALUE_LEAN) * app_chance      # honest chance: halfway between the app and the bookmaker
-            if chance < CALL_MIN_P: continue
+            best = None
+            for st in CALL_STATS:
+                e = _main_pra_line((p.get("book") or {}).get(st) or [])
+                if not e or e.get("p_over") is None or not e.get("under") or not e.get("price"): continue     # both sides are needed to know the bookmaker's own chance
+                side = "over" if e["p_over"] >= 0.5 else "under"; app_chance = e["p_over"] if side == "over" else 1 - e["p_over"]
+                io, iu = 1 / e["price"], 1 / e["under"]; mkt = (io if side == "over" else iu) / (io + iu)
+                chance = VALUE_LEAN * mkt + (1 - VALUE_LEAN) * app_chance                         # honest chance: halfway between the app and the bookmaker
+                if not best or chance > best[0]: best = (chance, st, e, side, app_chance, mkt)
+            if not best or best[0] < CALL_MIN_P: continue
+            chance, st, e, side, app_chance, mkt = best; price = e["price"] if side == "over" else e["under"]
             tags = []; g = gp.get(p["game_id"]) or {}
             if g.get("margin") is not None:
                 fav = g["margin"] if p["home"] else -g["margin"]
@@ -1506,9 +1510,9 @@ def compute_calls():
             if h is not None and h <= -8: tags.append("team scores low v this opponent")
             elif h is not None and h >= 8: tags.append("team scores high v this opponent")
             if p.get("absent"): tags.append(f"{len(p['absent'])} teammate{'s' if len(p['absent']) > 1 else ''} out")
-            l10 = [x["pts"] + x["reb"] + x["ast"] for x in (p.get("last10") or [])]
+            l10 = [x[st] for x in (p.get("last10") or []) if st in x]
             out.append(dict(price_time=p.get("odds_at"), game_id=p["game_id"], player_id=p["player_id"], player=p["player"], team=team, opp=p["opp"], home=p["home"], start=p["start"],
-                            stat="pra", line=e["line"], side=side, why=plain_why(p, "pra", e["line"], side), p=chance, app_p=app_chance, mkt_p=mkt, price=price, book=e.get("book"), expects=round(pra, 1), tags=tags,
+                            stat=st, line=e["line"], side=side, why=plain_why(p, st, e["line"], side), p=chance, app_p=app_chance, mkt_p=mkt, price=price, book=e.get("book"), expects=round(p["proj"][st], 1), tags=tags,
                             last10=l10, minutes=p.get("min"), absent=[a["name"] for a in (p.get("absent") or [])][:3]))
     out.sort(key=lambda x: -x["p"])
     return dict(calls=out[:3])
@@ -1520,7 +1524,7 @@ def log_calls(res):
         for x in res.get("calls", []):
             if x["start"] <= now_s: continue
             c.execute("INSERT OR IGNORE INTO pick_log(day,game_id,player_id,player,team,kind,stat,line,side,model_p,hit,n,price,book,in_combo,created,model_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                      (et_day(x["start"]), x["game_id"], x["player_id"], x["player"], x["team"], "call", "pra", x["line"], x["side"], x["p"], None, None, x["price"], x.get("book"), 0, now.isoformat(), mid))
+                      (et_day(x["start"]), x["game_id"], x["player_id"], x["player"], x["team"], "call", x.get("stat", "pra"), x["line"], x["side"], x["p"], None, None, x["price"], x.get("book"), 0, now.isoformat(), mid))
         c.commit()
 
 @app.get("/api/calls")
