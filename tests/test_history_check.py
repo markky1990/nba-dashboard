@@ -7,7 +7,7 @@ import app, history, odds
 @pytest.fixture(autouse=True)
 def _normal_month(request, monkeypatch):
     """The PRA download tests run in an ordinary month (December 2026 buys rebounds/assists instead; tested below)."""
-    if "ra_" not in request.node.name: monkeypatch.setattr(history, "_month", lambda now=None: "2026-10")
+    if not request.node.name.startswith("test_ra_"): monkeypatch.setattr(history, "_month", lambda now=None: "2026-10")
 
 def _db(balance):
     c = sqlite3.connect(":memory:"); odds.init(c)
