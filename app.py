@@ -100,6 +100,7 @@ def refresh_once():
     import ingest, repair
     with REFRESH_LOCK:
         t = dt.date.today()
+        _stage("tidy", tidy_storage)                     # first: room on the volume for everything after it
         data_ok = _stage("repair", repair.run_all) == "ok"
         data_ok = (_stage("reconcile", weekly_reconcile) != "failed") and data_ok     # a check that could not run means the data was not verified: no retrain this round
         data_ok = (_stage("ingest", lambda: ingest.run(t - dt.timedelta(days=10), t)) == "ok") and data_ok
@@ -129,15 +130,88 @@ def store_served_check():
         for r in results: c.execute("INSERT INTO model_checks VALUES(?,?)", (now, json.dumps(r)))
         c.commit()
 
-def backup_db(keep=7):
-    """Daily consistent copy of the database inside the data volume (SQLite online backup); keeps the newest `keep`."""
-    d = os.path.join(os.path.dirname(DB), "backups"); os.makedirs(d, exist_ok=True)
+BACKUPS_KEEP = 2            # daily safety copies kept on the 1 GB volume (owner: clean up rather than pay for more space)
+ARCHIVE_KEEP_DAYS = 2      # saved prices for games older than this keep only each bookmaker's LAST price before tip-off (the only one used)
+
+def _backup_dir(): return os.path.join(os.path.dirname(DB), "backups")
+
+def clear_stale_backups():
+    """Remove half-written safety copies (left when a copy failed, e.g. disk full) and keep only the newest BACKUPS_KEEP."""
+    d = _backup_dir()
+    if not os.path.isdir(d): return 0
+    gone = 0
+    for f in os.listdir(d):
+        if ".tmp" in f or f.endswith("-journal"):
+            try: os.remove(os.path.join(d, f)); gone += 1
+            except OSError: pass
+    for old in sorted(f for f in os.listdir(d) if f.endswith(".db"))[:-BACKUPS_KEEP]:
+        try: os.remove(os.path.join(d, old)); gone += 1
+        except OSError: pass
+    return gone
+
+def backup_db(keep=None):
+    """Daily compact copy of the database inside the data volume (VACUUM INTO: only the data in use), made only when there is room for it;
+    a failed copy is removed at once so it can never fill the disk. Keeps the newest BACKUPS_KEEP."""
+    import shutil
+    d = _backup_dir(); os.makedirs(d, exist_ok=True); clear_stale_backups()
     dest = os.path.join(d, f"nba-{dt.date.today():%Y%m%d}.db")
     if os.path.exists(dest): return dest
-    with closing(sqlite3.connect(DB)) as src, closing(sqlite3.connect(dest + ".tmp")) as dst: src.backup(dst)
-    os.replace(dest + ".tmp", dest)
-    for old in sorted(f for f in os.listdir(d) if f.endswith(".db"))[:-keep]: os.remove(os.path.join(d, old))
+    with closing(sqlite3.connect(DB)) as c:
+        used = c.execute("PRAGMA page_count").fetchone()[0] * c.execute("PRAGMA page_size").fetchone()[0] - c.execute("PRAGMA freelist_count").fetchone()[0] * c.execute("PRAGMA page_size").fetchone()[0]
+    if shutil.disk_usage(d).free < used * 1.3 + 50e6: raise RuntimeError(f"not enough free space for a safety copy (needs about {used * 1.3 / 1e6:.0f} MB)")
+    tmp = dest + ".tmp"
+    try:
+        with closing(sqlite3.connect(DB)) as src: src.execute("VACUUM INTO ?", (tmp,))
+        os.replace(tmp, dest)
+    except Exception:
+        for f in (tmp, tmp + "-journal"):
+            try: os.remove(f)
+            except OSError: pass
+        raise
+    clear_stale_backups()
     return dest
+
+def tidy_storage():
+    """Keep the 1 GB volume from filling: half-written copies removed, old price snapshots thinned (all of them on the first run)."""
+    gone = clear_stale_backups(); n = 0
+    with closing(con()) as c:
+        while True:
+            k = prune_archive(c)
+            if not k and not c.execute("SELECT 1 FROM odds_archive a JOIN games g ON g.game_id=a.game_id WHERE g.tip_utc < ? AND a.game_id NOT IN (SELECT game_id FROM archive_pruned) LIMIT 1",
+                                        ((dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=ARCHIVE_KEEP_DAYS)).strftime("%Y-%m-%dT%H:%MZ"),)).fetchone(): break
+            n += k
+        c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    return dict(backups_removed=gone, prices_removed=n)
+
+def prune_archive(c, now=None, max_games=200):
+    """Saved prices: for games that tipped off more than ARCHIVE_KEEP_DAYS ago, keep only each bookmaker's last price before tip-off for each line
+    (what closing prices, the price check and the studies use) and drop the earlier and later snapshots. A few games per call, short transactions."""
+    now = now or dt.datetime.now(dt.timezone.utc)
+    c.execute("CREATE TABLE IF NOT EXISTS archive_pruned(game_id TEXT PRIMARY KEY, at TEXT, removed INT)")
+    cutoff = (now - dt.timedelta(days=ARCHIVE_KEEP_DAYS)).strftime("%Y-%m-%dT%H:%MZ")
+    try:
+        games = c.execute("""SELECT DISTINCT a.game_id, g.tip_utc FROM odds_archive a JOIN games g ON g.game_id=a.game_id
+                             WHERE g.tip_utc IS NOT NULL AND g.tip_utc < ? AND a.game_id NOT IN (SELECT game_id FROM archive_pruned) LIMIT ?""", (cutoff, max_games)).fetchall()
+    except sqlite3.OperationalError: return 0
+    total = 0
+    for gid, tip in games:
+        keep = [r[0] for r in c.execute("""SELECT max(rowid) FROM odds_archive a WHERE game_id=? AND substr(fetched_at,1,16) <= substr(?,1,16) AND fetched_at = (
+                    SELECT max(b.fetched_at) FROM odds_archive b WHERE b.game_id=a.game_id AND b.player_id=a.player_id AND b.stat=a.stat AND b.line=a.line
+                    AND b.side=a.side AND b.book=a.book AND substr(b.fetched_at,1,16) <= substr(?,1,16))
+                    GROUP BY player_id, stat, line, side, book""", (gid, tip, tip))]
+        n = c.execute(f"DELETE FROM odds_archive WHERE game_id=? AND rowid NOT IN ({','.join('?' * len(keep)) or 'NULL'})", [gid] + keep).rowcount
+        c.execute("INSERT OR REPLACE INTO archive_pruned VALUES(?,?,?)", (gid, now.isoformat(), n)); c.commit(); total += n
+    return total
+
+def storage_info():
+    """For /api/health: free space on the data volume, database size, and the safety copies kept."""
+    import shutil
+    d = os.path.dirname(DB); u = shutil.disk_usage(d); out = dict(free_mb=round(u.free / 1e6), total_mb=round(u.total / 1e6))
+    try: out["database_mb"] = round(os.path.getsize(DB) / 1e6)
+    except OSError: pass
+    try: out["backups_mb"] = {f: round(os.path.getsize(os.path.join(_backup_dir(), f)) / 1e6) for f in sorted(os.listdir(_backup_dir()))}
+    except OSError: pass
+    return out
 
 _job = dict(state="idle", source=None, queued_at=None, started_at=None, finished_at=None)
 _job_lock = threading.Lock()
@@ -466,6 +540,9 @@ def one_time_reset():
         c.execute("INSERT INTO one_time_jobs VALUES(?,?)", (RESET_ID, dt.datetime.now(dt.timezone.utc).isoformat())); c.commit()
 
 init()
+if os.environ.get("AUTO_REFRESH") == "1":
+    try: clear_stale_backups()        # on start: a half-written safety copy left by a full disk is removed before anything else runs
+    except Exception: logging.exception("clearing stale backups failed")
 
 def who(x_user, x_code):
     check(x_code)
@@ -2316,7 +2393,7 @@ def health():
     age = _models_age()
     return dict(overall="ok" if not problems else "problem", problems=problems, data_through=last, projections_made=made, model_current=current, stages=st, served_check=sc,
                 finished_games_without_box_score=nobox, prices=dict(last_ok=ostat.get("last_ok"), last_error=ostat.get("error") or ostat.get("lines_error") or None, credits_left=ostat.get("remaining")),
-                models_age_days=round(age / 86400, 1) if age != float("inf") else None, backups=backups or [], speed=dict(SPEED), price_fetches=_safe(price_fetch_log, []), past_prices_check=_safe(past_prices_check, None), past_prices=_safe(past_prices_progress, None), phones=_safe(phone_speed, {}), phones_last=list(PHONE_TIMES)[-12:])
+                models_age_days=round(age / 86400, 1) if age != float("inf") else None, backups=backups or [], storage=_safe(storage_info, None), speed=dict(SPEED), price_fetches=_safe(price_fetch_log, []), past_prices_check=_safe(past_prices_check, None), past_prices=_safe(past_prices_progress, None), phones=_safe(phone_speed, {}), phones_last=list(PHONE_TIMES)[-12:])
 
 app.mount("/", StaticFiles(directory="static", html=True), name="static")
 
