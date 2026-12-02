@@ -716,7 +716,8 @@ def _enriched_build():
     """Projections + last-10 games, consistency counts per line, and bookmaker prices/edges where available."""
     import odds
     from model import over_prob
-    preds = guarded_projections()
+    T = [time.time()]; mark = lambda: T.append(time.time())          # timing log for /api/health (owner asked, 2 Dec 2026): which part is slow
+    preds = guarded_projections(); mark()
     ids = list({p["player_id"] for p in preds}); rows = {}
     with closing(con()) as c:
         if ids:
@@ -724,8 +725,8 @@ def _enriched_build():
             for r in c.execute(f"SELECT player_id,date,opp,home,min,pts,reb,ast,fg3m,stl,blk FROM player_games WHERE player_id IN ({q}) ORDER BY date DESC", ids):
                 rows.setdefault(r["player_id"], [])
                 if len(rows[r["player_id"]]) < 20: rows[r["player_id"]].append(dict(r))
-        book = odds.load(c); ages = odds.fetch_ages(c); times = odds.fetch_times(c)
-        ret = returning_status(c, ids); newt = new_team_status(c, [(p["player_id"], p["team"]) for p in preds])
+        mark(); book = odds.load(c); mark(); ages = odds.fetch_ages(c); times = odds.fetch_times(c); mark()
+        ret = returning_status(c, ids); newt = new_team_status(c, [(p["player_id"], p["team"]) for p in preds]); mark()
     # who realistically gets double-/triple-doubles: full stored history (this and last season) plus recent near-misses
     hist = {}
     if ids:
@@ -737,6 +738,7 @@ def _enriched_build():
             top3 = d[["pts", "reb", "ast"]].apply(lambda r: sorted(r, reverse=True), axis=1)
             near = [(c >= 3) or (c == 2 and t[2] >= 7) for c, t in zip(cats, top3)]
             hist[pid] = dict(games=len(d), td=int((cats >= 3).sum()), dd=int((cats >= 2).sum()), dd20=int((cats.head(20) >= 2).sum()), near20=int(sum(near[:20])))
+    mark()
     for p in preds:
         alphas = p["alphas"]            # each projection carries the spread values of the model that made it: models are never mixed
         h = hist.get(p["player_id"], dict(games=0, td=0, dd=0, dd20=0, near20=0)); p["dd_td_hist"] = h
@@ -804,6 +806,11 @@ def _enriched_build():
                 for l in rows_: l["stale"] = True; l["edge"] = None
             for s, v in p["book"].items():
                 for l in (v if isinstance(v, list) else [v]): l["stale"] = True; l["edge"] = None
+    mark()
+    names = ("projections", "last_games", "prices", "price_ages", "returning", "dd_history", "lines_and_chances")
+    SPEED["enriched_parts"] = {n: round(T[i + 1] - T[i], 2) for i, n in enumerate(names) if i + 1 < len(T)}
+    try: SPEED["enriched_size"] = dict(players=len(preds), priced_lines=sum(len(v) for p in preds for v in p.get("book", {}).values() if isinstance(v, list)))
+    except Exception: pass
     return preds
 
 def _results_table():
