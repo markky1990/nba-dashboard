@@ -2274,6 +2274,7 @@ def news_check_once(now=None, wait=True):
         _news_tables(c)
         before = {r[0]: (r[1], r[2]) for r in c.execute("SELECT player, status, team FROM news_state")}
         first = not before
+        if before == cur: return None                           # nothing changed: write nothing (any write makes every page work its numbers out again)
         c.execute("DELETE FROM news_state"); c.executemany("INSERT INTO news_state VALUES(?,?,?)", [(n, s, t) for n, (s, t) in cur.items()]); c.commit()
         if first: return None                                   # the first look only remembers the report
         events = news.changes(before, cur, teams, _important(c))

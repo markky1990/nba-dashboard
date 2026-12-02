@@ -74,3 +74,14 @@ def test_news_check_remembers_first_then_alerts_with_changes(client, monkeypatch
     assert m["title"] == "Late news: Jaylen Brown (BOS) OUT" and "Dropped: Brown Over 20.5 PTS" in m["body"] and sent
     assert client.get("/api/news", headers={"X-Code": "full"}).status_code == 200
     assert app.news_check_once(now, wait=False) is None                     # the same news is not sent twice
+
+def test_an_unchanged_injury_report_writes_nothing(client, monkeypatch):
+    import os
+    now = dt.datetime(2026, 12, 1, 0, 0, tzinfo=dt.timezone.utc)
+    monkeypatch.setattr(app, "projections_all", lambda: [dict(start="2026-12-01T02:00Z", team="BOS", opp="DAL")])
+    monkeypatch.setattr(app.sl, "injuries", lambda: {"X": dict(status="Out", team="BOS")})
+    app.news_check_once(now, wait=False)                                       # first look stores the report
+    before = (os.stat(app.DB).st_mtime_ns, os.path.getsize(app.DB + "-wal") if os.path.exists(app.DB + "-wal") else 0)
+    for _ in range(3): assert app.news_check_once(now, wait=False) is None
+    after = (os.stat(app.DB).st_mtime_ns, os.path.getsize(app.DB + "-wal") if os.path.exists(app.DB + "-wal") else 0)
+    assert before == after                                                     # no write, so pages do not have to work everything out again
