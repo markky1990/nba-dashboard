@@ -651,7 +651,11 @@ def _enriched_key():
     """Fingerprint of everything enriched() depends on. Any write to the database (new box scores, projections, prices, lineups) changes the
     file's stamp, as does a new saved model; and the current minute is included so price ages and 'game has started' are re-checked as time passes."""
     st = lambda f: (lambda x: (x.st_mtime_ns, x.st_size))(os.stat(f)) if os.path.exists(f) else None
-    return (st(DB), st(DB + "-wal"), st(predict.MODELS), int(time.time() // 60))
+    return (st(DB), st(DB + "-wal"), st(predict.MODELS), int(time.time() // ENRICH_EVERY_S))
+
+ENRICH_EVERY_S = 300   # with no new data, the main calculation is redone every 5 minutes (was every minute): the website's small shared computer is
+                       # held back when it works flat out, which made every page slow (timing log, 2 Dec 2026). Started games are still
+                       # removed at every request (_live_ok / _not_started_*), so nothing stale is offered.
 
 SPEED = {}                     # how long the heavy steps took last time (seconds), shown on /api/health so slowness can be seen from outside
 _warm = dict(on=False); _warm_evt = threading.Event(); _fresh = threading.local()
@@ -728,16 +732,7 @@ def _enriched_build():
         mark(); book = odds.load(c); mark(); ages = odds.fetch_ages(c); times = odds.fetch_times(c); mark()
         ret = returning_status(c, ids); newt = new_team_status(c, [(p["player_id"], p["team"]) for p in preds]); mark()
     # who realistically gets double-/triple-doubles: full stored history (this and last season) plus recent near-misses
-    hist = {}
-    if ids:
-        with closing(con()) as c:
-            q = ",".join("?" * len(ids))
-            full = pd.read_sql(f"SELECT player_id, date, pts, reb, ast FROM player_games WHERE player_id IN ({q}) ORDER BY date DESC", c, params=ids)
-        for pid, d in full.groupby("player_id"):
-            cats = (d.pts >= 10).astype(int) + (d.reb >= 10).astype(int) + (d.ast >= 10).astype(int)
-            top3 = d[["pts", "reb", "ast"]].apply(lambda r: sorted(r, reverse=True), axis=1)
-            near = [(c >= 3) or (c == 2 and t[2] >= 7) for c, t in zip(cats, top3)]
-            hist[pid] = dict(games=len(d), td=int((cats >= 3).sum()), dd=int((cats >= 2).sum()), dd20=int((cats.head(20) >= 2).sum()), near20=int(sum(near[:20])))
+    hist = _dd_history(ids)
     mark()
     for p in preds:
         alphas = p["alphas"]            # each projection carries the spread values of the model that made it: models are never mixed
@@ -812,6 +807,23 @@ def _enriched_build():
     try: SPEED["enriched_size"] = dict(players=len(preds), priced_lines=sum(len(v) for p in preds for v in p.get("book", {}).values() if isinstance(v, list)))
     except Exception: pass
     return preds
+
+_ddh = dict(key=None, val={})
+def _dd_history(ids):
+    """Double-/triple-double history per player. Worked out again only when new results are saved (it was a slow part of every rebuild)."""
+    if not ids: return {}
+    with closing(con()) as c: key = (results_stamp(c), tuple(sorted(map(str, ids))))
+    if _ddh["key"] == key: return _ddh["val"]
+    with closing(con()) as c:
+        q = ",".join("?" * len(ids))
+        full = pd.read_sql(f"SELECT player_id, date, pts, reb, ast FROM player_games WHERE player_id IN ({q}) ORDER BY date DESC", c, params=ids)
+    hist = {}
+    for pid, d in full.groupby("player_id"):
+        v = d[["pts", "reb", "ast"]].to_numpy(); srt = -np.sort(-v, axis=1)
+        cats = (v >= 10).sum(axis=1)
+        near = (cats >= 3) | ((cats == 2) & (srt[:, 2] >= 7))
+        hist[pid] = dict(games=len(d), td=int((cats >= 3).sum()), dd=int((cats >= 2).sum()), dd20=int((cats[:20] >= 2).sum()), near20=int(near[:20].sum()))
+    _ddh.update(key=key, val=hist); return hist
 
 def _results_table():
     with closing(con()) as c:

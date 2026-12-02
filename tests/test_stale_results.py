@@ -11,7 +11,7 @@ def test_key_changes_when_anything_is_written_to_the_database(tmp_path, monkeypa
 
 def test_key_changes_with_the_clock_so_price_age_is_re_checked(monkeypatch):
     base = time.time(); monkeypatch.setattr(time, "time", lambda: base); k1 = app._enriched_key()
-    monkeypatch.setattr(time, "time", lambda: base + 61); assert app._enriched_key() != k1
+    monkeypatch.setattr(time, "time", lambda: base + app.ENRICH_EVERY_S + 1); assert app._enriched_key() != k1      # every 5 minutes (was every minute)
     monkeypatch.setattr(time, "time", lambda: base + 9 * 3600); assert app._enriched_key() != k1
 
 def test_key_changes_when_a_new_model_is_saved(tmp_path, monkeypatch):
@@ -39,3 +39,16 @@ def test_api_answers_are_never_cached_by_the_browser(monkeypatch):
 def test_page_marks_old_prices_by_their_time_stamp_not_a_saved_flag():
     html = open("static/index.html").read()
     assert "oldAt(p.odds_at)" in html and "oldAt(((gameIdx[g]||{}).match||{}).prices_at)" in html and "setInterval(" in html
+
+def test_dd_history_matches_the_old_way_and_is_reused(tmp_path, monkeypatch):
+    import sqlite3, pandas as pd, numpy as np
+    monkeypatch.setattr(app, "DB", str(tmp_path / "d.db")); app._ddh.update(key=None, val={})
+    c = sqlite3.connect(app.DB)
+    c.execute("CREATE TABLE player_games(player_id TEXT, date TEXT, pts INT, reb INT, ast INT, game_id TEXT)")
+    rows = [("p", f"2026-11-{d:02d}", pts, reb, ast, f"g{d}") for d, (pts, reb, ast) in enumerate([(30, 12, 11), (20, 9, 10), (8, 7, 7), (12, 10, 3), (25, 5, 4)], 1)]
+    c.executemany("INSERT INTO player_games VALUES(?,?,?,?,?,?)", rows); c.commit()
+    monkeypatch.setattr(app, "results_stamp", lambda c: ("s", 1))
+    h = app._dd_history(["p"])["p"]
+    assert h == dict(games=5, td=1, dd=3, dd20=3, near20=2)                     # (20,9,10) has two 10s and a 9: near; (30,12,11) is a triple-double
+    c.execute("DELETE FROM player_games"); c.commit()
+    assert app._dd_history(["p"])["p"] == h                                      # same results stamp: reused, not worked out again
