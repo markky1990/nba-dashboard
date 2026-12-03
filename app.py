@@ -2243,7 +2243,7 @@ def export_hist_odds(key: str = ""):
     return dict(cols=cols, rows=[list(r) for r in rows])
 
 # ---------- late-news alerts: an important player newly ruled out shortly before his game -> picks worked out again -> phone alert ----------
-NEWS_EVERY = 180              # seconds between looks at the injury report while a game is near
+NEWS_EVERY = 600              # seconds between looks at the injury report while a game is near (was 3 min; ESPN refused the site on 3 Dec 2026)
 NEWS_WINDOW_H = 4             # only in the hours before a tip-off still to come (no alerts overnight or for tomorrow's games)
 NEWS_MIN_MINUTES = 24         # "important": averages this many minutes over his last 10 games
 
@@ -2417,7 +2417,7 @@ def health():
     age = _models_age()
     return dict(overall="ok" if not problems else "problem", problems=problems, data_through=last, projections_made=made, model_current=current, stages=st, served_check=sc,
                 finished_games_without_box_score=nobox, prices=dict(last_ok=ostat.get("last_ok"), last_error=ostat.get("error") or ostat.get("lines_error") or None, credits_left=ostat.get("remaining")),
-                models_age_days=round(age / 86400, 1) if age != float("inf") else None, backups=backups or [], storage=_safe(storage_info, None), speed=dict(SPEED), price_fetches=_safe(price_fetch_log, []), past_prices_check=_safe(past_prices_check, None), past_prices=_safe(past_prices_progress, None), phones=_safe(phone_speed, {}), phones_last=list(PHONE_TIMES)[-12:])
+                models_age_days=round(age / 86400, 1) if age != float("inf") else None, backups=backups or [], storage=_safe(storage_info, None), espn=_safe(lambda: __import__("espn").status(), None), speed=dict(SPEED), price_fetches=_safe(price_fetch_log, []), past_prices_check=_safe(past_prices_check, None), past_prices=_safe(past_prices_progress, None), phones=_safe(phone_speed, {}), phones_last=list(PHONE_TIMES)[-12:])
 
 app.mount("/", StaticFiles(directory="static", html=True), name="static")
 

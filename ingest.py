@@ -2,6 +2,7 @@
 import os, sqlite3, sys, json, time, datetime as dt
 from concurrent.futures import ThreadPoolExecutor
 import requests
+import espn
 
 H = {"User-Agent": "Mozilla/5.0"}
 SB = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard"
@@ -42,9 +43,11 @@ def market_lines(js):
 def get(url, params, tries=4):
     for i in range(tries):
         try:
-            r = requests.get(url, params=params, headers=H, timeout=30)
-            r.raise_for_status()
-            return r.json()
+            return espn.get(url, params=params)
+        except espn.Paused:
+            raise                                              # ESPN refused recently: do not keep asking
+        except requests.HTTPError as e:
+            if getattr(e.response, "status_code", None) in (403, 404, 429) or i == tries - 1: raise
         except Exception:
             if i == tries - 1:
                 raise

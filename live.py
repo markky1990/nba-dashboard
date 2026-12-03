@@ -2,18 +2,21 @@
 from zoneinfo import ZoneInfo
 import time, datetime as dt
 import requests
+import espn
 
 H = {"User-Agent": "Mozilla/5.0"}
 SB = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard"
 SUM = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/summary"
 _cache = {}
-LIVE_TTL = 5          # seconds: scores and box scores being watched are fetched from ESPN again once their copy is this old (ESPN itself caches for up to ~10 s)
+LIVE_TTL = 15         # seconds: scores and box scores being watched are fetched from ESPN again once their copy is this old (ESPN itself caches for up to ~10 s)
 
 def _get(url, **params):
     """ESPN occasionally returns an empty body; retry a few times before giving up."""
     for i in range(3):
         try:
-            r = requests.get(url, params=params, headers=H, timeout=20); r.raise_for_status(); return r.json()
+            return espn.get(url, params=params, timeout=20)
+        except (espn.Paused, requests.HTTPError):
+            raise                                              # refused or paused: no quick retries
         except Exception:
             if i == 2: raise
             time.sleep(0.6 * (i + 1))

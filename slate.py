@@ -3,6 +3,7 @@ import datetime as dt, re
 from zoneinfo import ZoneInfo
 ET = ZoneInfo("America/New_York")
 import requests
+import espn
 from bs4 import BeautifulSoup
 
 H = {"User-Agent": "Mozilla/5.0"}
@@ -17,7 +18,7 @@ def upcoming(days=2):
     out, today = [], dt.datetime.now(ET).date()
     for i in range(days):
         d = today + dt.timedelta(days=i)
-        js = requests.get(SB, params={"dates": d.strftime("%Y%m%d")}, headers=H, timeout=30).json()
+        js = espn.get(SB, params={"dates": d.strftime("%Y%m%d")})
         for e in js["events"]:
             c = e["competitions"][0]["competitors"]
             h = next(x for x in c if x["homeAway"] == "home"); a = next(x for x in c if x["homeAway"] == "away")
@@ -33,7 +34,7 @@ def upcoming(days=2):
     return res
 
 def injuries():
-    js = requests.get(INJ, headers=H, timeout=30).json()
+    js = espn.get(INJ)
     res = {}
     for t in js["injuries"]:
         for i in t["injuries"]:
@@ -43,7 +44,7 @@ def injuries():
 
 def injuries_full():
     """Every ESPN injury entry with its details (body part, injury, side, expected return), for the daily injury log."""
-    js = requests.get(INJ, headers=H, timeout=30).json(); out = []
+    js = espn.get(INJ); out = []
     for t in js.get("injuries", []):
         for i in t.get("injuries", []):
             a = i.get("athlete") or {}; d = i.get("details") or {}
