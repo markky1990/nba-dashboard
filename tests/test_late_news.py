@@ -63,7 +63,7 @@ def test_news_check_remembers_first_then_alerts_with_changes(client, monkeypatch
     monkeypatch.setattr(app, "projections_all", lambda: [dict(start="2026-12-01T02:00Z", team="BOS", opp="DAL")])
     monkeypatch.setattr(app, "_important", lambda c: {"Jaylen Brown"})
     report = {"Jaylen Brown": dict(status="Questionable", team="BOS")}
-    monkeypatch.setattr(app.sl, "injuries", lambda: report)
+    monkeypatch.setattr(app.sl, "injuries_full", lambda: [dict(player=n, player_id="1", status=v["status"], team=v["team"], body="", injury="", side="", return_date="", note="", reported="") for n, v in report.items()])
     picks = [[dict(game_id="g", player_id="2", player="Brown", stat="pts", side="over", line=20.5, p=.7, kind="leg")]]
     monkeypatch.setattr(app, "current_picks", lambda: picks[0])
     sent = []; monkeypatch.setattr(app, "send_alert", lambda m: sent.append(m) or 1)
@@ -79,9 +79,18 @@ def test_an_unchanged_injury_report_writes_nothing(client, monkeypatch):
     import os
     now = dt.datetime(2026, 12, 1, 0, 0, tzinfo=dt.timezone.utc)
     monkeypatch.setattr(app, "projections_all", lambda: [dict(start="2026-12-01T02:00Z", team="BOS", opp="DAL")])
-    monkeypatch.setattr(app.sl, "injuries", lambda: {"X": dict(status="Out", team="BOS")})
+    monkeypatch.setattr(app.sl, "injuries_full", lambda: [dict(player="X", player_id="1", status="Out", team="BOS", body="", injury="", side="", return_date="", note="", reported="")])
     app.news_check_once(now, wait=False)                                       # first look stores the report
     before = (os.stat(app.DB).st_mtime_ns, os.path.getsize(app.DB + "-wal") if os.path.exists(app.DB + "-wal") else 0)
     for _ in range(3): assert app.news_check_once(now, wait=False) is None
     after = (os.stat(app.DB).st_mtime_ns, os.path.getsize(app.DB + "-wal") if os.path.exists(app.DB + "-wal") else 0)
     assert before == after                                                     # no write, so pages do not have to work everything out again
+
+
+def test_only_in_the_three_hours_before_a_game(client, monkeypatch):
+    now = dt.datetime(2026, 12, 1, 0, 0, tzinfo=dt.timezone.utc); asked = []
+    monkeypatch.setattr(app.sl, "injuries_full", lambda: asked.append(1) or [])
+    monkeypatch.setattr(app, "projections_all", lambda: [dict(start="2026-12-01T03:30Z", team="BOS", opp="DAL")])     # 3.5 hours away
+    assert app.news_check_once(now, wait=False) is None and not asked
+    monkeypatch.setattr(app, "projections_all", lambda: [dict(start="2026-12-01T02:30Z", team="BOS", opp="DAL")])     # 2.5 hours away
+    app.news_check_once(now, wait=False); assert asked

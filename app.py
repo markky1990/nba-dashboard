@@ -427,10 +427,10 @@ def fast_results():
     finally: REFRESH_LOCK.release()
     return dict(games=len(todo))
 
-INJURY_LOG_EVERY = 3600      # look at the injury list once an hour; a row is stored only when a player's entry changes
 
-def log_injuries(c=None):
-    """Keep a history of injury reports (status, body part, injury, expected return) so injury severity can be studied later. Read-only for the app."""
+def log_injuries(c=None, data=None):
+    """Keep a history of injury reports (status, body part, injury, expected return) so injury severity can be studied later. Read-only for the app.
+    Fed by the late-news check (same single ESPN request), so ESPN is only asked in the 3 hours before games."""
     own = c is None; c = c or con()
     try:
         c.execute("""CREATE TABLE IF NOT EXISTS injury_log(id INTEGER PRIMARY KEY, seen_at TEXT, player_id TEXT, player TEXT, team TEXT, status TEXT, body TEXT,
@@ -439,7 +439,7 @@ def log_injuries(c=None):
         for r in c.execute("SELECT player, status, body, injury, return_date, reported FROM injury_log WHERE id IN (SELECT max(id) FROM injury_log GROUP BY player)"):
             last[r[0]] = tuple(r[1:])
         now = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%MZ"); n = 0
-        for x in sl.injuries_full():
+        for x in (data if data is not None else sl.injuries_full()):
             k = (x["status"], x["body"], x["injury"], x["return_date"], x["reported"])
             if not x["player"] or last.get(x["player"]) == k: continue
             c.execute("INSERT INTO injury_log(seen_at,player_id,player,team,status,body,injury,side,return_date,note,reported) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
@@ -449,14 +449,10 @@ def log_injuries(c=None):
         if own: c.close()
 
 def _results_loop():
-    time.sleep(120); inj_at = 0
+    time.sleep(120)
     while True:
         try: _stage("fast_results", fast_results)
         except Exception: logging.exception("fast results failed")
-        if time.time() - inj_at >= INJURY_LOG_EVERY:
-            inj_at = time.time()
-            try: log_injuries()
-            except Exception: logging.exception("injury log failed")
         time.sleep(RESULTS_EVERY)
 
 if os.environ.get("AUTO_REFRESH") == "1":
@@ -2244,7 +2240,7 @@ def export_hist_odds(key: str = ""):
 
 # ---------- late-news alerts: an important player newly ruled out shortly before his game -> picks worked out again -> phone alert ----------
 NEWS_EVERY = 600              # seconds between looks at the injury report while a game is near (was 3 min; ESPN refused the site on 3 Dec 2026)
-NEWS_WINDOW_H = 4             # only in the hours before a tip-off still to come (no alerts overnight or for tomorrow's games)
+NEWS_WINDOW_H = 3             # only in the 3 hours before a tip-off still to come (owner, 4 Dec 2026; no checks overnight or for tomorrow's games)
 NEWS_MIN_MINUTES = 24         # "important": averages this many minutes over his last 10 games
 
 def _news_tables(c):
@@ -2288,7 +2284,9 @@ def news_check_once(now=None, wait=True):
     now = now or dt.datetime.now(dt.timezone.utc)
     teams = _games_near(now)
     if not teams: return None
-    inj = sl.injuries(); cur = {n: (v["status"], v["team"]) for n, v in inj.items()}
+    full = sl.injuries_full(); cur = {x["player"]: (x["status"], x["team"]) for x in full if x.get("player")}
+    try: log_injuries(data=full)                                # the injury history comes from this same request (no separate hourly ESPN call)
+    except Exception: logging.exception("injury log failed")
     with closing(con()) as c:
         _news_tables(c)
         before = {r[0]: (r[1], r[2]) for r in c.execute("SELECT player, status, team FROM news_state")}
