@@ -68,3 +68,19 @@ def test_chunked_oversize_body_is_refused(blank):
     def gen(): yield b'{"x":"'; yield b"A" * 60000; yield b'"}'
     assert c.post("/api/parlay", content=b'{"x":"' + b"A" * 60000 + b'"}', headers={"content-type": "application/json"}).status_code == 413
     assert c.post("/api/parlay", content=gen(), headers={"content-type": "application/json"}).status_code == 413
+
+def test_espn_refusing_the_repair_does_not_stop_predictions(blank, monkeypatch):
+    import espn
+    calls = _fake_cycle(monkeypatch, None, {"problem": None})
+    def refused(*a, **k): raise espn.Paused("ESPN paused for 900 s after a refusal")
+    monkeypatch.setattr(repair, "run_all", refused)
+    app.refresh_once()
+    assert calls == ["train", "project"]                                       # results came from API-NBA: predictions still made
+    st = TestClient(app.app).get("/api/health").json()
+    assert st["stages"]["repair"]["state"] == "partial" and "ESPN unavailable" in st["stages"]["repair"]["note"]
+
+def test_other_repair_failures_still_stop_predictions(blank, monkeypatch):
+    calls = _fake_cycle(monkeypatch, None, {"problem": None})
+    def broken(*a, **k): raise ValueError("bad box score")
+    monkeypatch.setattr(repair, "run_all", broken)
+    app.refresh_once(); assert calls == []

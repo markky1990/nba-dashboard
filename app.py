@@ -87,7 +87,11 @@ def weekly_reconcile():
     with closing(con()) as c:
         row = _safe(lambda: c.execute("SELECT ran_at FROM refresh_status WHERE stage='reconcile'").fetchone())
     if row and row[0] and (dt.datetime.now(dt.timezone.utc) - dt.datetime.fromisoformat(row[0])).total_seconds() < 6.5 * 86400: return dict(skipped=True, problem=None)
-    out = repair.run_all(full_reconcile=True)
+    try: out = repair.run_all(full_reconcile=True)
+    except Exception as e:
+        import ingest
+        if ingest.espn_refused(e): return dict(skipped=True)          # ESPN refuses the site: the weekly check waits until it answers again
+        raise
     return dict(out, problem=("; ".join(x for x in [out.get("problem")] if x and "missing" in x)) or None)
 
 def _odds_on():
@@ -101,7 +105,8 @@ def refresh_once():
     with REFRESH_LOCK:
         t = dt.date.today()
         _stage("tidy", tidy_storage)                     # first: room on the volume for everything after it
-        data_ok = _stage("repair", repair.run_all) == "ok"
+        _repair_espn_down["v"] = False
+        rs = _stage("repair", repair_or_note); data_ok = rs == "ok" or (rs == "partial" and _repair_espn_down["v"])   # only "ESPN unavailable" may pass
         data_ok = (_stage("reconcile", weekly_reconcile) != "failed") and data_ok     # a check that could not run means the data was not verified: no retrain this round
         data_ok = (_stage("ingest", lambda: ingest.run(t - dt.timedelta(days=10), t)) == "ok") and data_ok
         if not data_ok:
@@ -114,6 +119,18 @@ def refresh_once():
         _stage("grade", grade_picks); _stage("grade_bets", grade_bets); _stage("log_picks", log_picks)
         _stage("served_check", store_served_check)
         _stage("backup", backup_db)
+
+_repair_espn_down = dict(v=False)
+
+def repair_or_note():
+    """The data repair step needs ESPN (rosters, re-checking old box scores). While ESPN refuses the site it is noted, not counted as a failure,
+    so the day's predictions are still made from the results API-NBA supplies."""
+    import repair, ingest
+    try: return repair.run_all()
+    except Exception as e:
+        if ingest.espn_refused(e):
+            _repair_espn_down["v"] = True; return dict(problem="ESPN unavailable: rosters and old box scores not re-checked")
+        raise
 
 def store_served_check():
     """Once a day, test the model being served and the predictions actually published, and keep both results (with the model they belong to)."""
@@ -415,10 +432,16 @@ def finished_not_stored():
         except sqlite3.OperationalError: none = set()
     return [g for g in final if g not in have and g not in none]
 
+API_RESULTS_EVERY = 1800; _api_results = {}
+
 def fast_results():
     """When a game turns Final, fetch just that result and mark the picks now instead of waiting for the 4-hour catch-up. Costs no Odds API credits."""
     todo = finished_not_stored()
-    if not todo or not REFRESH_LOCK.acquire(blocking=False): return dict(skipped=True)      # busy: the big catch-up is running and will do it
+    if not todo:                                          # ESPN refusing the site: finished games come from API-NBA instead, at most every 30 minutes
+        import espn, apinba
+        if not (espn.status()["paused_for_s"] > 0 and apinba.available() and time.time() - _api_results.get("at", 0) >= API_RESULTS_EVERY): return dict(skipped=True)
+        _api_results["at"] = time.time(); todo = ["api-nba"]
+    if not REFRESH_LOCK.acquire(blocking=False): return dict(skipped=True)      # busy: the big catch-up is running and will do it
     try:
         import ingest
         t = dt.date.today()

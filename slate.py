@@ -14,7 +14,15 @@ TEAM_NICK = {"ATL":"Hawks","BOS":"Celtics","BKN":"Nets","CHA":"Hornets","CHI":"B
 ALIAS = {"NYK": "NY", "SAS": "SA", "GSW": "GS", "NOP": "NO", "WAS": "WSH", "UTA": "UTAH", "PHO": "PHX"}  # rotowire -> espn
 
 def upcoming(days=2):
-    """Scheduled (not started) games for the next `days` calendar days (US Eastern dates, as ESPN keys them)."""
+    """Scheduled (not started) games for the next `days` calendar days (US Eastern dates, as ESPN keys them). If ESPN refuses the site,
+    the schedule comes from API-NBA instead (owner's free key)."""
+    try: return _upcoming_espn(days)
+    except Exception as e:
+        import apinba, ingest
+        if ingest.espn_refused(e) and apinba.available(): return apinba.upcoming(days)
+        raise
+
+def _upcoming_espn(days=2):
     out, today = [], dt.datetime.now(ET).date()
     for i in range(days):
         d = today + dt.timedelta(days=i)

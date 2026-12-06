@@ -273,7 +273,9 @@ def current_teams():
 def project(days=2):
     bundle = load_models(); m, alphas = bundle["models"], bundle["alphas"]
     games = [g for g in sl.upcoming(days) if g["status"] == "STATUS_SCHEDULED"]
-    inj = sl.injuries(); lu = sl.lineups()
+    try: inj = sl.injuries()
+    except Exception: inj = {}                            # ESPN's injury list unavailable: Rotowire's may-not-play lists below still apply
+    lu = sl.lineups()
     raw = pd.read_sql("SELECT * FROM player_games", sqlite3.connect(DB))
     cur = current_teams()
     if cur is None:                                       # no roster feed yet: fall back to the team he last played for

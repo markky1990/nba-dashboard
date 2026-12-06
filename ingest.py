@@ -113,11 +113,25 @@ def parse_box(g):
                              int(pm) if pm.lstrip("-").isdigit() else 0))
     return rows, market_lines(js)
 
+def espn_refused(e):
+    """ESPN said no (403/429) or the app is waiting after such a refusal: the moment to use API-NBA instead."""
+    return isinstance(e, espn.Paused) or getattr(getattr(e, "response", None), "status_code", None) in (403, 429)
+
 def run(start, end):
     os.makedirs(os.path.dirname(DB), exist_ok=True)
     con = sqlite3.connect(DB); con.executescript(SCHEMA); ensure_columns(con)
+    try:
+        finals = list(final_games(start, end))
+    except Exception as e:
+        import apinba
+        if espn_refused(e) and apinba.available(): return apinba.ingest(con, start, end)      # ESPN refuses the site: results from API-NBA
+        raise
+    import apinba
+    for g in finals:                                     # a game stored from API-NBA while ESPN was away: move it onto ESPN's id first
+        r = con.execute("SELECT game_id FROM games WHERE date=? AND home=? AND away=? AND game_id LIKE 'A%'", (g["date"], g["home"], g["away"])).fetchone()
+        if r: apinba.rekey(con, r[0], g["game_id"]); con.commit()
     have = {r[0] for r in con.execute("SELECT game_id FROM games")}
-    todo = [g for g in final_games(start, end) if g["game_id"] not in have]
+    todo = [g for g in finals if g["game_id"] not in have]
     print(f"{len(todo)} new games {start}..{end}", flush=True)
     def work(g):
         try: return g, parse_box(g)
